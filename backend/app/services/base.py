@@ -3,7 +3,30 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.schemas import PageResult
 from app.store import store
+
+
+def _decode_page_cursor(cursor: str) -> dict[str, Any]:
+    """通用模块的键集游标：记录 id 升序，翻页后不会因插入/改状态而重复。"""
+    import base64
+    import binascii
+
+    parts = str(cursor or "").split(".")
+    if len(parts) != 2 or parts[0] != "pi1":
+        raise ValueError("分页游标格式不正确")
+    try:
+        raw = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)).decode()
+    except (binascii.Error, UnicodeDecodeError) as error:
+        raise ValueError("分页游标无法解析") from error
+    return {"after": int(raw)}
+
+
+def _encode_page_cursor(after: int) -> str:
+    import base64
+
+    raw = str(int(after)).encode()
+    return "pi1." + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 class BaseModuleService:
@@ -15,6 +38,16 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    SORT_FIELDS: list[str] = ["id"]
+    FILTER_FIELDS: list[str] | None = None
+
+    def extract_filters(self, params) -> dict[str, str]:
+        allowed = self.FILTER_FIELDS if self.FILTER_FIELDS is not None else self.LIST_FIELDS
+        return {
+            key: value.strip()
+            for key, value in params.items()
+            if key in allowed and value.strip()
+        }
 
     def list_entries(
         self,
@@ -24,7 +57,26 @@ class BaseModuleService:
         status: str | None = None,
         page: int = 1,
         size: int = 20,
+        cursor: str | None = None,
+        selected: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
+        items, total, _next_cursor = self.page_entries(
+            filters=filters, keyword=keyword, status=status, page=page, size=size,
+            cursor=cursor, selected=selected,
+        )
+        return items, total
+
+    def page_entries(
+        self,
+        *,
+        filters: dict[str, str] | None = None,
+        keyword: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        size: int = 20,
+        cursor: str | None = None,
+        selected: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int, str | None]:
         rows = list(store.rows(self.MODULE))
         for field, expected in (filters or {}).items():
             if field in self.LIST_FIELDS:
@@ -37,9 +89,54 @@ class BaseModuleService:
             rows = [row for row in rows if keyword.casefold() in str(row.get(field, "")).casefold()]
         if status:
             rows = [row for row in rows if row.get("status") == status]
+        rows = self.sort_rows(rows)
         total = len(rows)
-        start = (page - 1) * size
-        return rows[start:start + size], total
+        if cursor:
+            after = _decode_page_cursor(cursor).get("after", 0)
+            rows = [row for row in rows if int(row.get("id", 0)) > after]
+            start = 0
+        else:
+            start = (page - 1) * size
+        window = rows[start:start + size]
+        next_cursor = None
+        if start + size < len(rows) and window:
+            next_cursor = _encode_page_cursor(int(window[-1].get("id", 0)))
+        return window, total, next_cursor
+
+    def sort_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """稳定的服务端排序；同值时以记录 id 兜底，避免翻页重复。"""
+        if len(self.SORT_FIELDS) == 1 and self.SORT_FIELDS[0] == "id":
+            return sorted(rows, key=lambda row: int(row.get("id", 0)))
+        return sorted(
+            rows,
+            key=lambda row: [str(row.get(field, "")) for field in self.SORT_FIELDS]
+            + [int(row.get("id", 0))],
+        )
+
+    def row_position(self, row: dict[str, Any]) -> int:
+        return int(row.get("id", 0))
+
+    def cursor_for(self, items: list[dict[str, Any]]) -> str | None:
+        if not items:
+            return None
+        return _encode_page_cursor(self.row_position(items[-1]))
+
+    def decorate_page(
+        self,
+        result: PageResult,
+        *,
+        filters: dict[str, Any] | None = None,
+        selected: str | None = None,
+        next_cursor: str | None = None,
+    ) -> PageResult:
+        result.next_cursor = (
+            next_cursor if next_cursor is not None else self.cursor_for(list(result.items))
+        )
+        result.filters = dict(filters or {})
+        if selected:
+            entry = self.get_entry(int(selected)) if str(selected).isdigit() else None
+            result.selected = entry
+        return result
 
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from app.routers import resource
 from app.routers import dashboard
+from app.routers import review
 
-ROUTERS = [dashboard, resource]
+ROUTERS = [dashboard, review, resource]
 
 # Export resource router for backward compatibility
 router = resource.router

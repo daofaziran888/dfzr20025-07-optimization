@@ -29,16 +29,20 @@ def list_entries(
     status: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=200),
+    cursor: str | None = Query(default=None, description="键集分页游标；优先于 page"),
+    selected: str | None = Query(default=None, description="翻页时需要定位的已选对象 id"),
 ) -> PageResult[dict]:
     service = require_service(module)
-    filters = {
-        key: value.strip()
-        for key, value in request.query_params.items()
-        if key in service.LIST_FIELDS and value.strip()
-    }
-    items, total = service.list_entries(
-        filters=filters, keyword=keyword, status=status, page=page, size=size)
-    return PageResult(items=items, total=total, page=page, size=size)
+    filters = service.extract_filters(request.query_params)
+    try:
+        items, total, next_cursor = service.page_entries(
+            filters=filters, keyword=keyword, status=status, page=page, size=size,
+            cursor=cursor, selected=selected)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    result = PageResult(items=items, total=total, page=page, size=size)
+    return service.decorate_page(
+        result, filters=filters, selected=selected, next_cursor=next_cursor)
 
 
 @router.get("/{module}/export")
@@ -49,11 +53,7 @@ def export_entries(
     status: str | None = Query(default=None),
 ) -> StreamingResponse:
     service = require_service(module)
-    filters = {
-        key: value.strip()
-        for key, value in request.query_params.items()
-        if key in service.LIST_FIELDS and value.strip()
-    }
+    filters = service.extract_filters(request.query_params)
     items, _ = service.list_entries(
         filters=filters, keyword=keyword, status=status, page=1, size=1_000_000)
     output = io.StringIO()

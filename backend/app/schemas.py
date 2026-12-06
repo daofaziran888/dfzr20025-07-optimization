@@ -13,6 +13,10 @@ class PageResult(BaseModel, Generic[T]):
     total: int
     page: int = 1
     size: int = 20
+    next_cursor: str | None = None
+    selected: dict[str, Any] | None = None
+    scope: str | None = None
+    filters: dict[str, Any] | None = None
 
 
 class ActionResult(BaseModel):
